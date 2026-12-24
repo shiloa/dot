@@ -2205,3 +2205,16 @@ captrConfigWatcher = hs.pathwatcher.new(os.getenv("HOME") .. "/.hammerspoon/", f
 end):start()
 
 logEvent("⌨️ Hammerspoon loaded — Ctrl+Cmd+Opt+R to record · Ctrl+Cmd+Opt+E to resume", 2)
+
+-- Keep this independent of the recording and monitor controls above.
+do
+    local ok, result = pcall(function()
+        return dofile(os.getenv("HOME") .. "/.config/teams-focus/focus.lua").start()
+    end)
+    if ok then
+        teamsFocus = result
+    else
+        print("Teams Focus failed to load: " .. tostring(result))
+    end
+end
+
