@@ -1,0 +1,1089 @@
+#!/usr/bin/env python3
+"""copilot-sessions: browse Copilot CLI chat sessions in a split-view TUI.
+
+Builds (and incrementally updates) a cache at ~/.copilot-session-cache that maps
+session-id -> metadata (title, last-interaction timestamp, high-level
+description, cwd/repo, checkpoint count). Metadata is derived from the latest
+context of each chat, preferring the most recent checkpoint when one exists.
+
+TUI:
+  - left pane  : "<short-id>  <when>  <title>"
+  - right pane : title + relative time + model + cwd/repo + summary
+  - navigate   : j/k or arrow keys, g/G jump, ctrl-f/b page
+  - search     : / to search (highlights title + description),
+                 n / p jump to next / previous match
+  - t          : (re)generate the selected session's title with copilot
+  - enter      : resume the highlighted session via
+                 `copilot --yolo --resume=<session-id>`
+  - r          : refresh cache (pick up new sessions)
+  - q / Esc    : quit
+
+Batch:
+  --build / --no-tui   build/refresh the cache, then exit (no TUI)
+  --refresh            rebuild every cached entry from source
+  --titles             AI-title weak (checkpoint-less) sessions via copilot;
+                       incremental + cached. --titles-all forces all sessions.
+                       Options: --limit=N, --workers=N (default 6),
+                       env COPILOT_TITLE_MODEL to pick the model.
+
+Pure standard library (sqlite3 + curses); no third-party deps.
+"""
+
+import concurrent.futures
+import curses
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import textwrap
+import threading
+import time
+from datetime import datetime, timezone
+
+HOME = os.path.expanduser("~")
+COPILOT_DIR = os.path.join(HOME, ".copilot")
+DB_PATH = os.path.join(COPILOT_DIR, "session-store.db")
+STATE_DIR = os.path.join(COPILOT_DIR, "session-state")
+CACHE_PATH = os.path.join(HOME, ".copilot-session-cache")
+
+UUID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I
+)
+
+
+# --------------------------------------------------------------------------- #
+# Metadata extraction
+# --------------------------------------------------------------------------- #
+def _clean(text, limit=None):
+    if not text:
+        return ""
+    text = text.replace("\r", " ")
+    # Strip harness scaffolding that sometimes leaks into auto summaries.
+    text = re.sub(r"^\s*USER ASKED:\s*", "", text, flags=re.I)
+    text = re.sub(r"\bELAPSED:.*", "", text, flags=re.S)
+    text = re.sub(r"\bLATEST THINKING:.*", "", text, flags=re.S)
+    text = re.sub(r"\s+", " ", text).strip()
+    if limit and len(text) > limit:
+        text = text[: limit - 1].rstrip() + "\u2026"
+    return text
+
+
+def _first_sentence(text, limit=90):
+    text = _clean(text)
+    if not text:
+        return ""
+    head = re.split(r"(?<=[.!?])\s", text, maxsplit=1)[0]
+    return _clean(head, limit)
+
+
+def _title_from(summary, first_msg):
+    for src in (summary, first_msg):
+        t = _first_sentence(src, 80)
+        if t:
+            return t
+    return "(untitled session)"
+
+
+def _parse_ts(value):
+    if not value:
+        return 0.0
+    value = str(value).strip().replace("Z", "+00:00")
+    for fmt in (None,):  # try fromisoformat first
+        try:
+            dt = datetime.fromisoformat(value)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except ValueError:
+            break
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
+        try:
+            return datetime.strptime(value[:19], fmt).replace(
+                tzinfo=timezone.utc
+            ).timestamp()
+        except ValueError:
+            continue
+    return 0.0
+
+
+def _load_from_db():
+    """Return {id: meta} sourced from session-store.db (the rich source)."""
+    if not os.path.exists(DB_PATH):
+        return {}
+    out = {}
+    uri = "file:%s?mode=ro" % DB_PATH
+    try:
+        con = sqlite3.connect(uri, uri=True, timeout=5)
+    except sqlite3.Error:
+        try:
+            con = sqlite3.connect(DB_PATH, timeout=5)
+        except sqlite3.Error:
+            return {}
+    con.row_factory = sqlite3.Row
+    try:
+        sessions = con.execute(
+            "SELECT id, cwd, repository, branch, summary, created_at, "
+            "updated_at FROM sessions"
+        ).fetchall()
+
+        # Latest checkpoint per session (highest checkpoint_number).
+        latest_cp = {}
+        for row in con.execute(
+            "SELECT session_id, checkpoint_number, title, overview "
+            "FROM checkpoints ORDER BY session_id, checkpoint_number"
+        ):
+            latest_cp[row["session_id"]] = row  # last wins == highest number
+        cp_counts = {}
+        for row in con.execute(
+            "SELECT session_id, COUNT(*) n FROM checkpoints GROUP BY session_id"
+        ):
+            cp_counts[row["session_id"]] = row["n"]
+
+        # First user message per session for a title fallback.
+        first_msg = {}
+        for row in con.execute(
+            "SELECT session_id, user_message FROM turns WHERE turn_index = 0"
+        ):
+            first_msg[row["session_id"]] = row["user_message"]
+
+        for s in sessions:
+            sid = s["id"]
+            cp = latest_cp.get(sid)
+            summary = s["summary"]
+            fmsg = first_msg.get(sid)
+            if cp and cp["title"]:
+                title = _clean(cp["title"], 80)
+            else:
+                title = _title_from(summary, fmsg)
+            if cp and cp["overview"]:
+                desc = _clean(cp["overview"])
+            elif summary:
+                desc = _clean(summary)
+            elif fmsg:
+                desc = _clean(fmsg)
+            else:
+                desc = ""
+            out[sid] = {
+                "id": sid,
+                "title": title,
+                "description": desc,
+                "cwd": s["cwd"] or "",
+                "repository": s["repository"] or "",
+                "branch": s["branch"] or "",
+                "checkpoints": cp_counts.get(sid, 0),
+                "last_interaction": s["updated_at"] or s["created_at"] or "",
+                "model": _model_from_events(sid),
+                "source": "db",
+            }
+    finally:
+        con.close()
+    return out
+
+
+def _read_yaml_scalars(path):
+    """Tiny YAML reader for the flat workspace.yaml scalars we need."""
+    data = {}
+    try:
+        with open(path, "r", errors="replace") as fh:
+            for line in fh:
+                m = re.match(r"^([a-zA-Z_]+):\s*(.*)$", line)
+                if m:
+                    data[m.group(1)] = m.group(2).strip().strip('"')
+    except OSError:
+        pass
+    return data
+
+
+def _first_user_msg_from_events(path):
+    try:
+        with open(path, "r", errors="replace") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or '"user.message"' not in line:
+                    continue
+                obj = json.loads(line)
+                if obj.get("type") == "user.message":
+                    return (obj.get("data") or {}).get("content")
+    except (OSError, json.JSONDecodeError):
+        pass
+    return None
+
+
+def _last_event_ts(path):
+    last = None
+    try:
+        with open(path, "r", errors="replace") as fh:
+            for line in fh:
+                line = line.strip()
+                if line:
+                    last = line
+    except OSError:
+        return ""
+    if not last:
+        return ""
+    try:
+        return json.loads(last).get("timestamp", "")
+    except json.JSONDecodeError:
+        return ""
+
+
+def _model_from_events(sid):
+    """Latest model id recorded in this session's events.jsonl (if any)."""
+    path = os.path.join(STATE_DIR, sid, "events.jsonl")
+    if not os.path.exists(path):
+        return ""
+    found = ""
+    try:
+        with open(path, "r", errors="replace") as fh:
+            for line in fh:
+                i = line.rfind('"model":"')
+                if i != -1:
+                    j = i + len('"model":"')
+                    k = line.find('"', j)
+                    if k != -1:
+                        found = line[j:k]
+    except OSError:
+        return ""
+    return found
+
+
+def _load_from_disk(skip_ids):
+    """Pick up sessions that exist on disk but not in the DB."""
+    out = {}
+    if not os.path.isdir(STATE_DIR):
+        return out
+    for sid in os.listdir(STATE_DIR):
+        if sid in skip_ids or not UUID_RE.match(sid):
+            continue
+        d = os.path.join(STATE_DIR, sid)
+        if not os.path.isdir(d):
+            continue
+        ws = _read_yaml_scalars(os.path.join(d, "workspace.yaml"))
+        events = os.path.join(d, "events.jsonl")
+        fmsg = _first_user_msg_from_events(events) if os.path.exists(events) else None
+
+        # Prefer last checkpoint title from index.md if present.
+        cp_title, cp_count = _disk_checkpoint(d)
+        title = (
+            cp_title
+            or _title_from(ws.get("name"), fmsg)
+        )
+        desc = _disk_overview(d) or _clean(ws.get("name")) or _clean(fmsg)
+        last = ws.get("updated_at") or _last_event_ts(events)
+        out[sid] = {
+            "id": sid,
+            "title": title,
+            "description": desc,
+            "cwd": ws.get("cwd", ""),
+            "repository": "",
+            "branch": "",
+            "checkpoints": cp_count,
+            "last_interaction": last or "",
+            "model": _model_from_events(sid),
+            "source": "disk",
+        }
+    return out
+
+
+def _disk_checkpoint(session_dir):
+    """Return (latest_title, count) from checkpoints/index.md if available."""
+    idx = os.path.join(session_dir, "checkpoints", "index.md")
+    if not os.path.exists(idx):
+        return None, 0
+    rows = []
+    try:
+        with open(idx, "r", errors="replace") as fh:
+            for line in fh:
+                m = re.match(r"^\|\s*(\d+)\s*\|\s*(.+?)\s*\|\s*(.+?)\s*\|", line)
+                if m:
+                    rows.append((int(m.group(1)), m.group(2).strip()))
+    except OSError:
+        return None, 0
+    if not rows:
+        return None, 0
+    rows.sort()
+    return rows[-1][1], len(rows)
+
+
+def _disk_overview(session_dir):
+    """Pull the <overview> block from the latest checkpoint file."""
+    cdir = os.path.join(session_dir, "checkpoints")
+    if not os.path.isdir(cdir):
+        return ""
+    files = sorted(
+        f for f in os.listdir(cdir)
+        if f.endswith(".md") and f != "index.md"
+    )
+    if not files:
+        return ""
+    path = os.path.join(cdir, files[-1])
+    try:
+        with open(path, "r", errors="replace") as fh:
+            text = fh.read()
+    except OSError:
+        return ""
+    m = re.search(r"<overview>(.*?)</overview>", text, re.S)
+    if m:
+        return _clean(m.group(1))
+    return _clean(text[:600])
+
+
+# --------------------------------------------------------------------------- #
+# Cache management
+# --------------------------------------------------------------------------- #
+def load_cache():
+    if not os.path.exists(CACHE_PATH):
+        return {"version": 1, "updated_at": "", "sessions": {}}
+    try:
+        with open(CACHE_PATH, "r") as fh:
+            data = json.load(fh)
+        if "sessions" not in data:
+            raise ValueError
+        return data
+    except (OSError, ValueError, json.JSONDecodeError):
+        return {"version": 1, "updated_at": "", "sessions": {}}
+
+
+def save_cache(cache):
+    cache["updated_at"] = datetime.now(timezone.utc).isoformat()
+    tmp = CACHE_PATH + ".tmp"
+    with open(tmp, "w") as fh:
+        json.dump(cache, fh, indent=2, ensure_ascii=False)
+    os.replace(tmp, CACHE_PATH)
+
+
+def build_index():
+    """All sessions discoverable right now: {id: meta}."""
+    idx = _load_from_db()
+    idx.update(_load_from_disk(skip_ids=set(idx.keys())))
+    return idx
+
+
+# Tables in session-store.db keyed by a session id (table, column).
+_SESSION_TABLES = [
+    ("sessions", "id"),
+    ("turns", "session_id"),
+    ("checkpoints", "session_id"),
+    ("session_files", "session_id"),
+    ("session_refs", "session_id"),
+    ("forge_trajectory_events", "session_id"),
+    ("search_index", "session_id"),
+]
+
+
+def delete_session(sid):
+    """Permanently delete a session from the DB, disk, and cache.
+
+    Returns (ok, message). Best-effort: a failure on one backend does not
+    prevent cleanup of the others.
+    """
+    removed = []
+    errors = []
+
+    # 1. Database rows.
+    if os.path.exists(DB_PATH):
+        try:
+            con = sqlite3.connect(DB_PATH, timeout=10)
+            try:
+                for table, col in _SESSION_TABLES:
+                    try:
+                        con.execute(
+                            "DELETE FROM %s WHERE %s = ?" % (table, col), (sid,)
+                        )
+                    except sqlite3.Error:
+                        pass
+                con.commit()
+                removed.append("db")
+            finally:
+                con.close()
+        except sqlite3.Error as exc:
+            errors.append("db (%s)" % exc)
+
+    # 2. On-disk session-state directory.
+    d = os.path.join(STATE_DIR, sid)
+    if os.path.isdir(d):
+        try:
+            shutil.rmtree(d)
+            removed.append("state")
+        except OSError as exc:
+            errors.append("state (%s)" % exc)
+
+    # 3. Encrypted m-sessions blob.
+    blob = os.path.join(COPILOT_DIR, "m-sessions", sid + ".json")
+    if os.path.exists(blob):
+        try:
+            os.remove(blob)
+            removed.append("blob")
+        except OSError as exc:
+            errors.append("blob (%s)" % exc)
+
+    ok = not errors
+    if ok:
+        msg = "deleted %s (%s)" % (sid[:8], ", ".join(removed) or "nothing")
+    else:
+        msg = "deleted %s with errors: %s" % (sid[:8], "; ".join(errors))
+    return ok, msg
+
+
+def sync_cache(force=False):
+    """Create the cache on first run; on later runs add only new session-ids.
+
+    Returns (cache, added_count).
+    """
+    cache = load_cache()
+    index = build_index()
+    added = 0
+    for sid, meta in index.items():
+        if force or sid not in cache["sessions"]:
+            cache["sessions"][sid] = meta
+            added += 1
+        else:
+            # Backfill fields introduced after this entry was first cached.
+            cur = cache["sessions"][sid]
+            if not cur.get("model") and meta.get("model"):
+                cur["model"] = meta["model"]
+    if added or force or not os.path.exists(CACHE_PATH):
+        save_cache(cache)
+    return cache, added
+
+
+# --------------------------------------------------------------------------- #
+# Presentation helpers
+# --------------------------------------------------------------------------- #
+def rel_time(iso):
+    ts = _parse_ts(iso)
+    if not ts:
+        return "unknown"
+    delta = max(0, time.time() - ts)
+    mins = delta / 60
+    if mins < 1:
+        return "just now"
+    if mins < 60:
+        return "%dm ago" % int(mins)
+    hours = mins / 60
+    if hours < 24:
+        return "%dh ago" % int(hours)
+    days = hours / 24
+    if days < 7:
+        return "%dd ago" % int(days)
+    weeks = days / 7
+    if weeks < 5:
+        return "%dw ago" % int(weeks)
+    months = days / 30
+    if months < 12:
+        return "%dmo ago" % int(months)
+    return "%dy ago" % int(days / 365)
+
+
+def _compact_rel(iso):
+    """Compact relative time for the list column, e.g. '3h', '2d', '5mo'."""
+    ts = _parse_ts(iso)
+    if not ts:
+        return "?"
+    delta = max(0, time.time() - ts)
+    mins = delta / 60
+    if mins < 1:
+        return "now"
+    if mins < 60:
+        return "%dm" % int(mins)
+    hours = mins / 60
+    if hours < 24:
+        return "%dh" % int(hours)
+    days = hours / 24
+    if days < 7:
+        return "%dd" % int(days)
+    weeks = days / 7
+    if weeks < 5:
+        return "%dw" % int(weeks)
+    months = days / 30
+    if months < 12:
+        return "%dmo" % int(months)
+    return "%dy" % int(days / 365)
+
+
+def session_rows(cache):
+    rows = list(cache["sessions"].values())
+    rows.sort(key=lambda m: _parse_ts(m.get("last_interaction")), reverse=True)
+    return rows
+
+
+# --------------------------------------------------------------------------- #
+# AI title generation (invokes copilot non-interactively)
+# --------------------------------------------------------------------------- #
+TITLE_PROMPT = (
+    "Below is the start of a GitHub Copilot CLI session. Reply with ONLY a "
+    "concise 3-7 word Title Case title that captures the essence of what the "
+    "user is trying to do. No quotes, no trailing punctuation, no preamble, "
+    "no explanation.\n\n"
+)
+
+
+def _session_transcript(sid, meta):
+    parts = []
+    if os.path.exists(DB_PATH):
+        try:
+            con = sqlite3.connect("file:%s?mode=ro" % DB_PATH, uri=True,
+                                  timeout=5)
+            for row in con.execute(
+                "SELECT user_message FROM turns WHERE session_id=? "
+                "ORDER BY turn_index LIMIT 6", (sid,)
+            ):
+                if row[0]:
+                    parts.append("USER: " + _clean(row[0], 400))
+            con.close()
+        except sqlite3.Error:
+            pass
+    text = "\n".join(parts)
+    if not text:
+        text = meta.get("description", "") or meta.get("title", "")
+    return text[:2500]
+
+
+def generate_title(sid, meta, model=None, timeout=120):
+    """Return an AI-generated title for the session, or None on failure."""
+    transcript = _session_transcript(sid, meta)
+    if not transcript.strip():
+        return None
+    cmd = ["copilot", "-p", TITLE_PROMPT + transcript, "-s", "--no-color",
+           "--allow-all-tools", "--available-tools"]
+    if model:
+        cmd += ["--model", model]
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True,
+                             timeout=timeout)
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    lines = [ln.strip() for ln in out.stdout.splitlines() if ln.strip()]
+    if not lines:
+        return None
+    title = _clean(lines[-1], 80).strip().strip('"').strip("'").rstrip(".")
+    if not title or len(title) > 90:
+        return None
+    return title
+
+
+def _needs_ai_title(meta):
+    return (
+        meta.get("checkpoints", 0) == 0
+        and meta.get("title_source") != "ai"
+        and bool((meta.get("description") or "").strip())
+    )
+
+
+def _arg_value(argv, flag):
+    for a in argv:
+        if a.startswith(flag + "="):
+            return a.split("=", 1)[1]
+    return None
+
+
+def run_titles(argv):
+    """Batch-generate AI titles for weak-title sessions, incrementally."""
+    cache, _ = sync_cache()
+    sessions = cache["sessions"]
+    force_all = "--titles-all" in argv
+    model = os.environ.get("COPILOT_TITLE_MODEL")
+    limit = _arg_value(argv, "--limit")
+    limit = int(limit) if limit and limit.isdigit() else 0
+    wv = _arg_value(argv, "--workers")
+    workers = int(wv) if wv and wv.isdigit() else 6
+
+    def candidate(sid, m):
+        if force_all:
+            return (bool((m.get("description") or "").strip())
+                    and m.get("title_source") != "ai")
+        return _needs_ai_title(m)
+
+    todo = [sid for sid, m in sessions.items() if candidate(sid, m)]
+    todo.sort(key=lambda s: _parse_ts(sessions[s].get("last_interaction")),
+              reverse=True)
+    if limit:
+        todo = todo[:limit]
+    total = len(todo)
+    if not total:
+        print("No sessions need AI titles.", file=sys.stderr)
+        return 0
+    print("Generating AI titles for %d sessions (workers=%d, model=%s)..."
+          % (total, workers, model or "default"), file=sys.stderr)
+    done = 0
+    lock = threading.Lock()
+
+    def work(sid):
+        return sid, generate_title(sid, sessions[sid], model=model)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+        futs = [ex.submit(work, sid) for sid in todo]
+        for fut in concurrent.futures.as_completed(futs):
+            sid, title = fut.result()
+            with lock:
+                done += 1
+                if title:
+                    sessions[sid]["title"] = title
+                    sessions[sid]["title_source"] = "ai"
+                    print("[%d/%d] %s  %s" % (done, total, sid[:8], title),
+                          file=sys.stderr)
+                else:
+                    print("[%d/%d] %s  (skipped)" % (done, total, sid[:8]),
+                          file=sys.stderr)
+                if done % 10 == 0:
+                    save_cache(cache)
+    save_cache(cache)
+    print("Done. Titles saved to %s" % CACHE_PATH, file=sys.stderr)
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+# TUI
+# --------------------------------------------------------------------------- #
+HELP = (" j/k move  / search  n/p next/prev  t title  x delete  "
+        "enter resume  r refresh  q quit ")
+
+
+class UI:
+    def __init__(self, stdscr, cache):
+        self.scr = stdscr
+        self.cache = cache
+        self.all_rows = session_rows(cache)
+        self.rows = self.all_rows
+        self.sel = 0
+        self.top = 0          # scroll offset of the list
+        self.query = ""       # in-progress search input
+        self.search = ""      # committed/active search (drives highlight)
+        self.matches = []     # row indices matching self.search
+        self.match_set = set()
+        self.searching = False
+        self.confirm_delete = False
+        self.resume_id = None
+        self.status = "%d sessions" % len(self.all_rows)
+
+    # -- colors ----------------------------------------------------------- #
+    def init_colors(self):
+        curses.start_color()
+        try:
+            curses.use_default_colors()
+            bg = -1
+        except curses.error:
+            bg = curses.COLOR_BLACK
+        curses.init_pair(1, curses.COLOR_CYAN, bg)      # headings / accents
+        curses.init_pair(2, curses.COLOR_BLACK, curses.COLOR_CYAN)  # selected
+        curses.init_pair(3, curses.COLOR_YELLOW, bg)    # time / meta
+        curses.init_pair(4, curses.COLOR_GREEN, bg)     # repo/cwd
+        curses.init_pair(5, curses.COLOR_WHITE, curses.COLOR_BLUE)  # bars
+        curses.init_pair(6, curses.COLOR_BLACK, curses.COLOR_YELLOW)  # search
+
+    def _put(self, y, x, text, attr=0):
+        """addstr that never raises on the last cell / out-of-bounds."""
+        try:
+            self.scr.addstr(y, x, text, attr)
+        except curses.error:
+            pass
+
+    def _put_hl(self, y, x, text, base_attr, maxw):
+        """Write text, highlighting case-insensitive matches of self.search."""
+        maxw = max(0, maxw)
+        text = text[:maxw]
+        q = self.search.lower()
+        if not q:
+            self._put(y, x, text, base_attr)
+            return
+        low = text.lower()
+        hl = curses.color_pair(6) | curses.A_BOLD
+        i = 0
+        cx = x
+        n = len(q)
+        while i < len(text):
+            j = low.find(q, i)
+            if j < 0:
+                self._put(y, cx, text[i:], base_attr)
+                break
+            if j > i:
+                self._put(y, cx, text[i:j], base_attr)
+                cx += j - i
+            self._put(y, cx, text[j:j + n], hl)
+            cx += n
+            i = j + n
+
+    def update_search(self):
+        """Recompute self.search/matches from the input buffer."""
+        self.search = self.query.strip()
+        q = self.search.lower()
+        self.matches = []
+        if q:
+            for i, r in enumerate(self.rows):
+                hay = (r.get("title", "") + " " + r.get("description", "")
+                       + " " + r["id"]).lower()
+                if q in hay:
+                    self.matches.append(i)
+        self.match_set = set(self.matches)
+
+    def _jump_first_match(self):
+        if not self.search:
+            return
+        if not self.matches:
+            self.status = "pattern not found: %s" % self.search
+            return
+        ahead = [m for m in self.matches if m >= self.sel]
+        self.sel = ahead[0] if ahead else self.matches[0]
+        self.status = "%d match(es) for /%s" % (len(self.matches), self.search)
+
+    def _next_match(self):
+        if not self.matches:
+            self.status = "no matches"
+            return
+        ahead = [m for m in self.matches if m > self.sel]
+        self.sel = ahead[0] if ahead else self.matches[0]
+        self.status = "match %d/%d" % (
+            self.matches.index(self.sel) + 1, len(self.matches))
+
+    def _prev_match(self):
+        if not self.matches:
+            self.status = "no matches"
+            return
+        behind = [m for m in self.matches if m < self.sel]
+        self.sel = behind[-1] if behind else self.matches[-1]
+        self.status = "match %d/%d" % (
+            self.matches.index(self.sel) + 1, len(self.matches))
+
+    # -- drawing ---------------------------------------------------------- #
+    def draw(self):
+        scr = self.scr
+        scr.erase()
+        h, w = scr.getmaxyx()
+        if h < 6 or w < 40:
+            self._put(0, 0, "Terminal too small")
+            scr.refresh()
+            return
+        left_w = max(28, int(w * 0.42))
+        right_x = left_w + 1
+        right_w = w - right_x - 1
+        list_h = h - 3  # title bar + footer(2)
+
+        self._draw_titlebar(w)
+        self._adjust_scroll(list_h)
+        self._draw_list(left_w, list_h)
+        self._draw_divider(left_w, h)
+        self._draw_detail(right_x, right_w, list_h)
+        self._draw_footer(h, w)
+        if self.confirm_delete:
+            self._draw_modal(h, w)
+        scr.refresh()
+
+    def _draw_titlebar(self, w):
+        scr = self.scr
+        title = " Copilot Sessions "
+        if self.search:
+            sub = " %d sessions  ·  %d match(es) for /%s " % (
+                len(self.all_rows), len(self.matches), self.search)
+        else:
+            sub = " %d sessions " % len(self.all_rows)
+        bar = (title + sub).ljust(w)[: w - 1]
+        scr.attron(curses.color_pair(5) | curses.A_BOLD)
+        self._put(0, 0, bar)
+        scr.attroff(curses.color_pair(5) | curses.A_BOLD)
+
+    def _adjust_scroll(self, list_h):
+        if self.sel < self.top:
+            self.top = self.sel
+        elif self.sel >= self.top + list_h:
+            self.top = self.sel - list_h + 1
+
+    def _draw_list(self, left_w, list_h):
+        scr = self.scr
+        if not self.rows:
+            self._put(2, 2, "no matches", curses.color_pair(3))
+            return
+        inner = left_w - 2          # content width after marker + gap
+        for i in range(list_h):
+            ridx = self.top + i
+            if ridx >= len(self.rows):
+                break
+            r = self.rows[ridx]
+            y = 1 + i
+            selected = ridx == self.sel
+            matched = ridx in self.match_set
+            short = r["id"][:8]
+            rt = _compact_rel(r.get("last_interaction"))
+            title = r.get("title", "")
+            body = "%-8s %4s  %s" % (short, rt, title)
+            body = body[:inner]
+            if selected:
+                base = curses.A_REVERSE | curses.A_BOLD
+                self._put(y, 1, body.ljust(inner), base)
+                self._put(y, 0, "\u258c", curses.color_pair(1) | curses.A_BOLD)
+                self._put_hl(y, 1, body, base, inner)
+            elif self.search:
+                marker = "\u2023" if matched else " "
+                self._put(y, 0, marker,
+                          curses.color_pair(3) | curses.A_BOLD)
+                self._put_hl(y, 1, body, 0, inner)
+            else:
+                self._put(y, 0, " ")
+                self._put(y, 1, "%-8s" % short, curses.color_pair(1))
+                self._put(y, 10, "%4s" % rt, curses.color_pair(3))
+                self._put(y, 16, title[: max(0, inner - 15)])
+
+    def _draw_divider(self, left_w, h):
+        for y in range(1, h - 2):
+            try:
+                self.scr.addstr(y, left_w, "\u2502", curses.color_pair(1))
+            except curses.error:
+                pass
+
+    def _draw_detail(self, x, w, list_h):
+        scr = self.scr
+        if not self.rows:
+            return
+        r = self.rows[self.sel]
+        y = 1
+
+        def put(text, attr=0, indent=0, hl=False):
+            nonlocal y
+            if y >= 1 + list_h:
+                return
+            maxw = max(0, w - indent - 1)
+            if hl and self.search:
+                self._put_hl(y, x + indent, text, attr, maxw)
+            else:
+                self._put(y, x + indent, text[:maxw], attr)
+            y += 1
+
+        put(r["title"], curses.color_pair(1) | curses.A_BOLD, hl=True)
+        put("\u2500" * min(w, 60), curses.color_pair(1))
+        meta = "%s  \u00b7  %s" % (
+            rel_time(r.get("last_interaction")),
+            r["id"],
+        )
+        put(meta, curses.color_pair(3))
+        if r.get("model"):
+            put("model: " + r["model"], curses.color_pair(3))
+        if r.get("repository"):
+            put("repo: " + r["repository"], curses.color_pair(4))
+        if r.get("cwd"):
+            put("cwd:  " + r["cwd"], curses.color_pair(4))
+        bits = []
+        if r.get("checkpoints"):
+            bits.append("%d checkpoint(s)" % r["checkpoints"])
+        bits.append("source: %s" % r.get("source", "?"))
+        if r.get("title_source") == "ai":
+            bits.append("title: ai")
+        put("  \u00b7  ".join(bits), curses.A_DIM)
+        y += 1
+        put("Summary", curses.color_pair(1) | curses.A_BOLD)
+        desc = r.get("description") or "(no summary captured for this session)"
+        for para in desc.split("\n"):
+            for line in textwrap.wrap(para, max(10, w - 1)) or [""]:
+                put(line, hl=True)
+                if y >= 1 + list_h:
+                    break
+
+    def _draw_footer(self, h, w):
+        scr = self.scr
+        if self.searching:
+            prompt = "/" + self.query
+            scr.attron(curses.color_pair(3) | curses.A_BOLD)
+            self._put(h - 2, 0, prompt.ljust(w)[: w - 1])
+            scr.attroff(curses.color_pair(3) | curses.A_BOLD)
+        else:
+            self._put(h - 2, 0, (" " + self.status).ljust(w)[: w - 1],
+                      curses.A_DIM)
+        scr.attron(curses.color_pair(5))
+        self._put(h - 1, 0, HELP.ljust(w)[: w - 1])
+        scr.attroff(curses.color_pair(5))
+
+    def _draw_modal(self, h, w):
+        if not self.rows:
+            return
+        r = self.rows[self.sel]
+        title = r.get("title", "")
+        lines = [
+            "Delete this session?",
+            "%s  %s" % (r["id"][:8], title),
+            "",
+            "[y] yes        [n] no",
+        ]
+        bw = min(w - 2, max(24, max(len(s) for s in lines) + 4))
+        bh = len(lines) + 2
+        by = max(0, (h - bh) // 2)
+        bx = max(0, (w - bw) // 2)
+        attr = curses.color_pair(5) | curses.A_BOLD
+        for i in range(bh):
+            self._put(by + i, bx, " " * bw, attr)
+        for i, s in enumerate(lines):
+            a = attr
+            if i == 0:
+                a = curses.color_pair(5) | curses.A_BOLD | curses.A_UNDERLINE
+            self._put(by + 1 + i, bx + 2, s[: bw - 4], a)
+    # -- input ------------------------------------------------------------ #
+    def run(self):
+        curses.curs_set(0)
+        self.init_colors()
+        self.scr.keypad(True)
+        while True:
+            self.draw()
+            ch = self.scr.getch()
+            if self.searching:
+                if not self._handle_search_key(ch):
+                    return
+                continue
+            if self.confirm_delete:
+                self._handle_confirm_key(ch)
+                continue
+            if ch in (ord("q"), 27):
+                return
+            elif ch in (ord("j"), curses.KEY_DOWN):
+                self._move(1)
+            elif ch in (ord("k"), curses.KEY_UP):
+                self._move(-1)
+            elif ch == ord("g"):
+                self.sel = 0
+            elif ch in (ord("G"),):
+                self.sel = max(0, len(self.rows) - 1)
+            elif ch in (curses.KEY_NPAGE, 6):  # ctrl-f
+                self._move(10)
+            elif ch in (curses.KEY_PPAGE, 2):  # ctrl-b
+                self._move(-10)
+            elif ch == ord("/"):
+                self.searching = True
+                self.query = self.search
+            elif ch == ord("n"):
+                self._next_match()
+            elif ch in (ord("p"), ord("N")):
+                self._prev_match()
+            elif ch == ord("t"):
+                self._regen_title()
+            elif ch == ord("x"):
+                if self.rows:
+                    self.confirm_delete = True
+            elif ch == ord("r"):
+                self._refresh()
+            elif ch in (curses.KEY_ENTER, 10, 13):
+                if self.rows:
+                    self.resume_id = self.rows[self.sel]["id"]
+                    return
+
+    def _move(self, delta):
+        if not self.rows:
+            return
+        self.sel = max(0, min(len(self.rows) - 1, self.sel + delta))
+
+    def _handle_search_key(self, ch):
+        if ch in (10, 13, curses.KEY_ENTER):
+            self.searching = False
+            self.update_search()
+            self._jump_first_match()
+        elif ch == 27:  # esc cancels search
+            self.searching = False
+            self.query = ""
+            self.search = ""
+            self.matches = []
+            self.match_set = set()
+            self.status = "%d sessions" % len(self.all_rows)
+        elif ch in (curses.KEY_BACKSPACE, 127, 8):
+            self.query = self.query[:-1]
+            self.update_search()
+        elif 32 <= ch < 127:
+            self.query += chr(ch)
+            self.update_search()
+        return True
+
+    def _refresh(self):
+        self.cache, added = sync_cache()
+        self.all_rows = session_rows(self.cache)
+        self.rows = self.all_rows
+        self.sel = min(self.sel, max(0, len(self.rows) - 1))
+        self.update_search()
+        self.status = "refreshed: +%d new (%d total)" % (
+            added, len(self.all_rows)
+        )
+
+    def _handle_confirm_key(self, ch):
+        if ch in (ord("y"), ord("Y")):
+            self.confirm_delete = False
+            self._do_delete()
+        elif ch in (ord("n"), ord("N"), 27, ord("q")):
+            self.confirm_delete = False
+            self.status = "delete cancelled"
+
+    def _do_delete(self):
+        if not self.rows:
+            return
+        sid = self.rows[self.sel]["id"]
+        ok, msg = delete_session(sid)
+        self.cache["sessions"].pop(sid, None)
+        save_cache(self.cache)
+        self.all_rows = session_rows(self.cache)
+        self.rows = self.all_rows
+        self.sel = min(self.sel, max(0, len(self.rows) - 1))
+        self.update_search()
+        self.status = msg
+
+    def _regen_title(self):
+        if not self.rows:
+            return
+        r = self.rows[self.sel]
+        self.status = "generating title for %s \u2026" % r["id"][:8]
+        self.draw()
+        title = generate_title(r["id"], r)
+        if title:
+            r["title"] = title
+            r["title_source"] = "ai"
+            self.cache["sessions"][r["id"]]["title"] = title
+            self.cache["sessions"][r["id"]]["title_source"] = "ai"
+            save_cache(self.cache)
+            self.status = "title updated: %s" % title
+        else:
+            self.status = "title generation failed for %s" % r["id"][:8]
+
+
+# --------------------------------------------------------------------------- #
+# Entry point
+# --------------------------------------------------------------------------- #
+def main(argv):
+    if "--help" in argv or "-h" in argv:
+        print(__doc__)
+        return 0
+
+    if "--titles" in argv or "--titles-all" in argv:
+        return run_titles(argv)
+
+    force = "--refresh" in argv or "--rebuild" in argv
+    cache, added = sync_cache(force=force)
+
+    if "--build" in argv or "--no-tui" in argv:
+        print("Cache: %s" % CACHE_PATH)
+        print("Sessions: %d (added %d this run)" %
+              (len(cache["sessions"]), added))
+        return 0
+
+    if not cache["sessions"]:
+        print("No Copilot sessions found under %s" % COPILOT_DIR)
+        return 1
+
+    resume_id = curses.wrapper(lambda scr: _run_ui(scr, cache))
+    if resume_id:
+        print("Resuming session %s ..." % resume_id)
+        try:
+            os.execvp("copilot",
+                      ["copilot", "--yolo", "--resume=%s" % resume_id])
+        except OSError:
+            # Fall back to a subprocess if exec/PATH lookup fails.
+            return subprocess.call(
+                ["copilot", "--yolo", "--resume=%s" % resume_id]
+            )
+    return 0
+
+
+def _run_ui(scr, cache):
+    ui = UI(scr, cache)
+    ui.run()
+    return ui.resume_id
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        sys.exit(130)
