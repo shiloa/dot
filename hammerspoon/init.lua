@@ -2218,3 +2218,4 @@ do
     end
 end
 
+dellKVM = dofile(os.getenv("HOME") .. "/.config/dell-kvm/switch.lua").start()
